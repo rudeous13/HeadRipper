@@ -215,6 +215,17 @@ def _probe_token(api_base: str, token: str, headers: dict, endpoint: str, accept
         return False, -1, str(e)
 
 def _vm_roots(vm: dict) -> list[dict]:
+    # Current library viewmodels use JSON:API `included` content tiles.
+    included = vm.get("included")
+    if isinstance(included, list):
+        tiles = [
+            entry.get("attributes", {})
+            for entry in included
+            if isinstance(entry, dict) and entry.get("type") == "library-content-tile"
+        ]
+        if tiles:
+            return tiles
+
     for key in ("items", "tiles", "cards", "results"):
         v = vm.get(key)
         if isinstance(v, list):
@@ -478,6 +489,7 @@ def main() -> int:
     ap.add_argument("--relogin", action="store_true", help="Force fresh login to refresh HSNGJWT")
     ap.add_argument("--headless-browser", action="store_true", help="Headless playwright login (not recommended)")
     ap.add_argument("--no-index", action="store_true", help="Skip merged index file")
+    ap.add_argument("--no-download", action="store_true", help="Skip launching Download_Audio.py after cataloging")
     ap.add_argument("--categories-file", default=str(SAVED_DIR / "categories_overrides.json"),
                     help="Optional JSON file for category overrides (array for current location or map of location->array)")
     ap.add_argument("--debug-http", action="store_true", help="Verbose HTTP debug (sets HR_DEBUG_HTTP=1)")
@@ -533,7 +545,8 @@ def main() -> int:
 
     ok("Done with loading the catalog.")
     
-    subprocess.run(["python", "Download_Audio.py"])
+    if not args.no_download:
+        subprocess.run([sys.executable, "Download_Audio.py"])
     return 0
 
 if __name__=="__main__":

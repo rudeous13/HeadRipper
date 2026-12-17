@@ -7,6 +7,7 @@ import re
 import unicodedata
 from headspace_headers import build_headers
 from headspace_variants import fetch_sleepcast_variants_v3
+from headspace_covers import apply_cover
 
 SAVE_DIR = Path("Saved")
 AUDIO_DIR = SAVE_DIR / "Audio"
@@ -77,6 +78,33 @@ def select_item(items, selector):
     return [item for item in items if (item.get("title") or "").casefold() == requested_title]
 
 
+def parse_number_selection(selection, item_count):
+    """Parse comma-separated item numbers and ranges; return None for Back."""
+    selection = selection.strip()
+    if selection == "0":
+        return None
+    selected = []
+    try:
+        for part in selection.split(","):
+            part = part.strip()
+            if not part:
+                raise ValueError
+            if "-" in part:
+                start_text, end_text = part.split("-", 1)
+                start, end = int(start_text), int(end_text)
+                if start < 1 or end < start or end > item_count:
+                    raise ValueError
+                selected.extend(range(start, end + 1))
+            else:
+                number = int(part)
+                if number < 1 or number > item_count:
+                    raise ValueError
+                selected.append(number)
+    except ValueError:
+        return []
+    return [index - 1 for index in dict.fromkeys(selected)]
+
+
 def list_locations():
     found = set()
     for f in SAVE_DIR.glob("viewmodel_*.json"):
@@ -94,17 +122,55 @@ def pick_location():
     print("\n== Pick Category ==")
     for i, loc in enumerate(locs, 1):
         print(f"  {i}) {loc}")
-    choice = input(f"Choose [1-{len(locs)}] default 1: ").strip()
-    if not choice:
-        return locs[0]
-    try:
-        return locs[int(choice) - 1]
-    except:
-        return locs[0]
+    print("  0) Exit")
+    while True:
+        choice = input(f"Choose [0-{len(locs)}] default 1: ").strip()
+        if not choice:
+            return locs[0]
+        if choice == "0":
+            return None
+        if choice.isdigit() and 1 <= int(choice) <= len(locs):
+            return locs[int(choice) - 1]
+        print("Invalid choice. Enter a listed number or 0 to exit.")
 
 
 def load_viewmodels(location):
-    return list(SAVE_DIR.glob(f"viewmodel_{location}_*.json"))
+    # Keep topic numbering stable and identical to the displayed menu order.
+    return sorted(SAVE_DIR.glob(f"viewmodel_{location}_*.json"), key=lambda path: path.name.casefold())
+
+
+def topic_number_for(location, topic_id):
+    for number, path in enumerate(load_viewmodels(location), 1):
+        if path.stem.split("_")[-1] == str(topic_id):
+            return number
+    return None
+
+
+def topic_folder_name(location, topic_id, topic_name):
+    number = topic_number_for(location, topic_id)
+    prefix = f"{number}. " if number is not None else ""
+    return sanitize_filename(prefix + topic_name)
+
+
+def topic_name_for(location, topic_id):
+    for topic in SEED_TOPICS.get(location, []):
+        if str(topic.get("id")) == str(topic_id):
+            return topic.get("name") or f"id={topic_id}"
+    catalog_path = SAVE_DIR / f"categories_{location}.json"
+    try:
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+        if isinstance(catalog, list):
+            for topic in catalog:
+                if isinstance(topic, dict) and str(topic.get("id")) == str(topic_id):
+                    return topic.get("name") or f"id={topic_id}"
+    except (json.JSONDecodeError, OSError):
+        pass
+    return f"id={topic_id}"
+
+
+def show_breadcrumb(location, topic_name, topic_id, *steps):
+    parts = [location, f"{topic_name} (id={topic_id})", *steps]
+    print(f"\nYou are here: {' > '.join(parts)}")
 
 
 def pick_viewmodel(location):
@@ -114,21 +180,38 @@ def pick_viewmodel(location):
         return None, None
 
     print(f"\n== {location} Topic ==")
+    names = {str(t.get("id")): t.get("name") for t in SEED_TOPICS.get(location, [])}
+    catalog_path = SAVE_DIR / f"categories_{location}.json"
+    if catalog_path.exists():
+        try:
+            catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+            if isinstance(catalog, list):
+                names.update({str(t.get("id")): t.get("name") for t in catalog if isinstance(t, dict) and t.get("id") is not None and t.get("name")})
+        except (json.JSONDecodeError, OSError):
+            pass
+    if location == "MEDITATE":
+        # The source export often has richer names than the menu cache.
+        try:
+            source = json.loads(Path("Meditation.txt").read_text(encoding="utf-8"))
+            topics = source.get("topics", []) if isinstance(source, dict) else source
+            names.update({str(t.get("id")): t.get("name") for t in topics if isinstance(t, dict) and t.get("id") is not None and t.get("name")})
+        except (json.JSONDecodeError, OSError, TypeError):
+            pass
     topic_map = []
     for i, f in enumerate(files, 1):
         topic_id = f.stem.split("_")[-1]
-        name = next(
-            (t["name"] for t in SEED_TOPICS.get(location, []) if str(t["id"]) == topic_id),
-            f"id={topic_id}"
-        )
+        name = names.get(topic_id, f"id={topic_id}")
         topic_map.append((f, topic_id, name))
         print(f"  {i}) {name} (id={topic_id})")
 
-    choice = input(f"Choose [1-{len(files)}]: ").strip()
-    try:
-        return topic_map[int(choice) - 1]
-    except:
-        return topic_map[0]
+    print("  0) Back to locations")
+    while True:
+        choice = input(f"Choose [0-{len(files)}]: ").strip()
+        if choice == "0":
+            return None, None, None
+        if choice.isdigit() and 1 <= int(choice) <= len(topic_map):
+            return topic_map[int(choice) - 1]
+        print("Invalid choice. Enter a listed number or 0 to go back.")
 
 
 def parse_items_from_viewmodel(data):
@@ -160,9 +243,11 @@ def parse_items_from_viewmodel(data):
             attrs = entry.get("attributes", {})
             items.append({
                 "category": attrs.get("contentTypeDisplayValue") or "Uncategorized",
+                "contentType": attrs.get("contentType"),
                 "title": attrs.get("title"),
                 "contentId": attrs.get("contentId"),
                 "entityId": attrs.get("entityId"),  # ✅ will now be set properly
+                "imageMediaId": attrs.get("imageMediaId") or attrs.get("headerImageMediaId"),
                 "subtext": attrs.get("subtext"),
                 "subtextSecondary": attrs.get("subtextSecondary"),
                 "bodyText": attrs.get("bodyText"),
@@ -176,7 +261,10 @@ def fetch_variants(entity_id, headers,  content_type=None, args=None):
                                            date_override=args.sleep_date if args else None,
                                            include_split=args.include_split if args else False)
     else:
-        print("Using v1 API for other variation medias")
+        is_animation = str(content_type or "").upper() == "ANIMATION"
+        media_prefix = "video/" if is_animation else "audio/"
+        media_container = "mp4" if is_animation else "mp3"
+        print("Using v1 API for animation video variants" if is_animation else "Using v1 API for audio variants")
         url = f"https://api.prod.headspace.com/content/activities?activityGroupIds={entity_id}&limit=100&page=0"
         resp = requests.get(url, headers=headers)
         if not resp.ok:
@@ -203,22 +291,101 @@ def fetch_variants(entity_id, headers,  content_type=None, args=None):
                 attrs = media_lookup.get(mid)
                 if not attrs:
                     continue
-                # Ensure this is a real audio file
-                if not attrs.get("filename") or not attrs.get("mimeType", "").startswith("audio/"):
+                # Keep video variants for ANIMATION tiles and audio variants otherwise.
+                mime_type = str(attrs.get("mimeType") or "").lower()
+                if not attrs.get("filename") or not mime_type.startswith(media_prefix):
                     continue
                 variants.append({
                     "id": mid,
                     "filename": attrs.get("filename"),
-                    "url": f"https://api.prod.headspace.com/content-aggregation/v1/content/media-items/{mid}/download?container=mp3",
+                    "mimeType": attrs.get("mimeType"),
+                    "extension": "mp4" if is_animation else "mp3",
+                    "url": f"https://api.prod.headspace.com/content-aggregation/v1/content/media-items/{mid}/download?container={media_container}",
                     "duration": attrs.get("durationInMs"),
-                    "codec": attrs.get("audioCodec"),
-                    "bitrate": attrs.get("audioBitrateInKbps"),
+                    "sizeBytes": attrs.get("fileSizeBytes") or attrs.get("sizeInBytes") or attrs.get("fileSize"),
+                    "width": attrs.get("width") or attrs.get("videoWidth"),
+                    "height": attrs.get("height") or attrs.get("videoHeight"),
+                    "bitrate": attrs.get("videoBitrateInKbps") or attrs.get("audioBitrateInKbps") or attrs.get("bitrate"),
+                    "codec": attrs.get("videoCodec") or attrs.get("audioCodec"),
                 })
 
         return variants
 
 
+def fetch_item_variants(item, headers, args):
+    if is_sleepcast(item) or args.sleepcast:
+        return fetch_variants(item.get("contentId"), headers,
+                              content_type="SLEEPCAST", args=args)
+    content_type = "ANIMATION" if is_video(item) else item.get("contentType") or item.get("category")
+    return fetch_variants(item.get("entityId"), headers,
+                          content_type=content_type, args=args)
+
+
+def choose_batch_variants(items, headers, args):
+    """Fetch item variants, then collect every variant choice with one prompt."""
+    available = {}
+    selectable = []
+    print("\n== Available Versions ==")
+    for item in items:
+        variants = fetch_item_variants(item, headers, args)
+        available[id(item)] = variants
+        if len(variants) <= 1:
+            if variants:
+                print(f"{item.get('title', 'Untitled')}: one version available")
+            else:
+                print(f"{item.get('title', 'Untitled')}: no variants; direct download will be tried")
+            continue
+
+        print(f"\n{item.get('title', 'Untitled')}:")
+        is_video_item = is_video(item)
+        for number, variant in enumerate(variants, 1):
+            details = [Path(variant.get("filename") or "version").name]
+            try:
+                duration = float(variant.get("duration") or 0)
+            except (TypeError, ValueError):
+                duration = 0
+            if duration:
+                details.append(f"{duration / 60_000:.1f} min")
+            if is_video_item and variant.get("width") and variant.get("height"):
+                details.append(f"{variant['width']}x{variant['height']}")
+            print(f"  {number}) {' | '.join(details)}")
+        selectable.append((item, variants))
+
+    if not selectable:
+        return available
+
+    print("\nChoose a version number for each item listed above, in order, or A to download all its versions.")
+    print("Example: 3,A,A. Enter 0 to go back.")
+    while True:
+        raw = input(f"Choose for {len(selectable)} item(s): ").strip()
+        if raw == "0":
+            return None
+        choices = [value.strip().casefold() for value in raw.split(",")]
+        valid = len(choices) == len(selectable)
+        if valid:
+            for choice, (_, variants) in zip(choices, selectable):
+                if choice not in {"a", "all"} and not (
+                        choice.isdigit() and 1 <= int(choice) <= len(variants)):
+                    valid = False
+                    break
+        if valid:
+            for choice, (item, variants) in zip(choices, selectable):
+                if choice not in {"a", "all"}:
+                    available[id(item)] = [variants[int(choice) - 1]]
+            return available
+        print("Enter one listed number or A for all versions per item, separated by commas, or 0 to go back.")
+
+
 def download_audio(cid, out_path, headers, container="mp3", url = ""):
+    # Leave completed downloads intact when a user reruns a topic or batch.
+    # Empty files are treated as interrupted downloads and fetched again.
+    try:
+        if out_path.is_file() and out_path.stat().st_size > 0:
+            print(f"[skip] Already exists: {out_path.name}")
+            return False
+    except OSError:
+        pass
+
     if url == "":
         url = f"https://api.prod.headspace.com/content-aggregation/v1/content/media-items/{cid}/download?container={container}"
     else:
@@ -230,12 +397,209 @@ def download_audio(cid, out_path, headers, container="mp3", url = ""):
             print(f"[err] Unauthorized for {cid}, token expired?")
             return
         total = int(resp.headers.get("content-length", 0))
+        if out_path.suffix.lower() == ".mp4" and total:
+            print(f"[video] Server download size: {total / 1_000_000:.1f} MB")
         out_path.parent.mkdir(parents=True, exist_ok=True)
         with open(out_path, "wb") as f, tqdm(total=total, unit="B", unit_scale=True, desc=out_path.name) as bar:
             for chunk in resp.iter_content(chunk_size=8192):
                 if chunk:
                     f.write(chunk)
                     bar.update(len(chunk))
+    return True
+def is_animation(item):
+    return str(item.get("contentType") or "").upper() == "ANIMATION"
+
+
+def is_video(item):
+    return is_animation(item) or str(item.get("contentType") or "").upper() == "VIDEO"
+
+
+def filter_media_items(items, media_type):
+    if media_type == "all":
+        return items
+    want_video = media_type == "video"
+    return [item for item in items if is_video(item) == want_video]
+
+
+def is_sleepcast(item):
+    return (str(item.get("contentType") or "").upper() == "SLEEPCAST"
+            or str(item.get("category") or "").upper() == "SLEEPCAST")
+
+
+def get_variant_size_bytes(variant, headers):
+    size = variant.get("sizeBytes")
+    try:
+        if size is not None and float(size) > 0:
+            return int(float(size))
+    except (TypeError, ValueError):
+        pass
+
+    url = variant.get("url")
+    if not url:
+        return None
+    try:
+        response = requests.head(url, headers=headers, allow_redirects=True, timeout=15)
+        response.raise_for_status()
+        size = int(response.headers.get("content-length", 0))
+        return size if size > 0 else None
+    except (requests.RequestException, ValueError):
+        return None
+
+
+def estimate_variant_size_bytes(variant):
+    try:
+        bitrate = float(variant.get("bitrate"))
+        duration_ms = float(variant.get("duration"))
+        if bitrate > 0 and duration_ms > 0:
+            return bitrate * duration_ms / 8
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def video_variant_score(variant):
+    """Rank server renditions from smallest to largest using available metadata."""
+    def positive_number(value):
+        try:
+            number = float(value)
+            return number if number > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    size = positive_number(variant.get("sizeBytes"))
+    if size is not None:
+        return (0, size)
+
+    bitrate = positive_number(variant.get("bitrate"))
+    duration = positive_number(variant.get("duration"))
+    if bitrate is not None and duration is not None:
+        # kbps * milliseconds / 8 estimates bytes.
+        return (0, bitrate * duration / 8)
+
+    width = positive_number(variant.get("width"))
+    height = positive_number(variant.get("height"))
+    if width is not None and height is not None:
+        return (1, width * height)
+    return (2, 0)
+
+
+def download_item(item, out_dir, headers, args, *, interactive=False, breadcrumb=None,
+                  confirm_download=True, prepared_variants=None, variants_preselected=False):
+    title = sanitize_filename(item.get("title", "audio"))
+    animation = is_video(item)
+
+    variants = (prepared_variants if prepared_variants is not None
+                else fetch_item_variants(item, headers, args))
+
+    if not variants:
+        extension = "mp4" if animation else args.container
+        out_path = out_dir / f"{title}.{extension}"
+        print(f"No {'video' if animation else 'audio'} variants found; trying direct media download.")
+        if animation:
+            direct_url = f"https://api.prod.headspace.com/content-aggregation/v1/content/media-items/{item.get('contentId')}/download?container=mp4"
+            size = get_variant_size_bytes({"url": direct_url}, headers)
+            print(f"[video] Direct download size: {size / 1_000_000:.1f} MB" if size else "[video] Direct download size: unknown")
+            if interactive and confirm_download:
+                print("  0) Back")
+                confirm = input("Download this video? [y/N/0]: ").strip().casefold()
+                if confirm not in {"y", "yes"}:
+                    print("Returning to the previous menu.")
+                    return False
+            download_audio(item.get("contentId"), out_path, headers, url=direct_url)
+            apply_cover(item.get("imageMediaId"), out_path, headers)
+        else:
+            download_audio(item.get("contentId"), out_path, headers, container=args.container)
+            apply_cover(item.get("imageMediaId"), out_path, headers)
+        return True
+
+    server_variant_count = len(variants)
+    if animation and args.variant != "manual":
+        for variant in variants:
+            variant["sizeBytes"] = get_variant_size_bytes(variant, headers)
+        if server_variant_count > 1:
+            ordered_variants = sorted(variants, key=video_variant_score)
+            variants = [ordered_variants[-1]]
+            print(f"[video] Server offers {server_variant_count} renditions; selecting the highest-quality one: {variants[0].get('filename')}")
+        else:
+            print("[video] Server returned one video rendition; downloading it as provided.")
+        selected_size = variants[0].get("sizeBytes")
+        estimated_size = estimate_variant_size_bytes(variants[0])
+        if selected_size:
+            print(f"[video] Selected size: {selected_size / 1_000_000:.1f} MB")
+        elif estimated_size:
+            print(f"[video] Estimated selected size: ~{estimated_size / 1_000_000:.1f} MB")
+        else:
+            print("[video] Selected size: unknown")
+        if interactive and confirm_download and server_variant_count == 1:
+            if breadcrumb:
+                show_breadcrumb(*breadcrumb, "Video/animation", "Confirm download")
+            print("  0) Back")
+            confirm = input("Download this rendition? [y/N/0]: ").strip().casefold()
+            if confirm not in {"y", "yes"}:
+                print("Returning to the previous menu.")
+                return False
+    if interactive and args.variant == "manual" and not variants_preselected:
+        if animation:
+            for variant in variants:
+                if not variant.get("sizeBytes"):
+                    variant["sizeBytes"] = get_variant_size_bytes(variant, headers)
+        if breadcrumb:
+            show_breadcrumb(*breadcrumb, "Video/animation" if animation else "Audio", "Choose rendition")
+        print("\n== Variants ==")
+        for i, variant in enumerate(variants, 1):
+            size = variant.get("sizeBytes")
+            estimate = estimate_variant_size_bytes(variant)
+            size_label = (f"{float(size) / 1_000_000:.1f} MB" if size
+                          else f"~{estimate / 1_000_000:.1f} MB estimated" if estimate
+                          else "size unknown")
+            resolution = f"{variant.get('width')}x{variant.get('height')}" if variant.get("width") and variant.get("height") else ""
+            print(f"  {i}) {variant.get('filename', '')} {resolution} {size_label}")
+        print("  0) Back")
+        choice = input(f"Choose [0-{len(variants)}]: ").strip()
+        if choice == "0":
+            return False
+        try:
+            index = int(choice) - 1
+            variants = [variants[index]] if 0 <= index < len(variants) else [variants[0]]
+        except (ValueError, IndexError):
+            variants = [variants[0]]
+        if animation:
+            selected_size = variants[0].get("sizeBytes")
+            estimate = estimate_variant_size_bytes(variants[0])
+            if selected_size:
+                print(f"[video] Selected size: {selected_size / 1_000_000:.1f} MB")
+            elif estimate:
+                print(f"[video] Estimated selected size: ~{estimate / 1_000_000:.1f} MB")
+            else:
+                print("[video] Selected size: unknown")
+    elif not interactive and args.variant == "manual":
+        if animation:
+            ordered_variants = sorted(variants, key=video_variant_score)
+            variants = [ordered_variants[-1]]
+        else:
+            variants = [variants[0]]
+
+    for variant in variants:
+        media_id = variant.get("id")
+        extension = variant.get("extension") or ("mp4" if animation else args.container)
+        if animation:
+            out_name = f"{title}.mp4"
+        elif is_sleepcast(item) or args.sleepcast:
+            if args.include_split:
+                role = str(variant.get("role") or "mixed").title()
+                out_name = f"{title} ({role}).{extension}"
+            else:
+                out_name = f"{title}.{extension}"
+        else:
+            filename = Path(variant.get("filename") or "").name
+            if filename and Path(filename).suffix.lower() == f".{extension}":
+                out_name = filename
+            else:
+                out_name = f"{title}-{media_id}.{extension}"
+        out_path = out_dir / out_name
+        download_audio(media_id, out_path, headers, url=variant.get("url"))
+        apply_cover(item.get("imageMediaId"), out_path, headers)
+    return True
 
 
 def parse_args():
@@ -244,6 +608,8 @@ def parse_args():
     ap.add_argument("--topic-id")
     ap.add_argument("--item", "--title", dest="item",
                     help="Download one cached item by its 1-based number or exact title")
+    ap.add_argument("--media-type", choices=["all", "audio", "video"], default="all",
+                    help="Choose which cached item types to download")
     ap.add_argument("--sleepcast", action="store_true",
                     help="Use the v3 Sleepcast playable-assets API")
     ap.add_argument("--container", choices=["mp3", "aac"], default="mp3")
@@ -260,82 +626,133 @@ def parse_args():
     return ap.parse_args()
 
 def interactive_flow(args):
-    location = pick_location()
-    if not location:
-        return
-    vm_file, topic_id, topic_name = pick_viewmodel(location)
-    if not vm_file:
-        return
-    with open(vm_file, encoding="utf-8") as f:
-        data = json.load(f)
-    items = parse_items_from_viewmodel(data)
-    if args.item:
-        items = select_item(items, args.item)
-        if not items:
-            print(f"No item matching {args.item!r} found in this topic.")
+    while True:
+        location = pick_location()
+        if not location:
             return
-    if not items:
-        print("No items found in this topic.")
-        return
-    print("\n== Pick Audio ==")
-    for i, it in enumerate(items, 1):
-        print(f"  {i}) {it['title']} ({it['category']}) [cid={it['contentId']} eid={it['entityId']}] {it.get('subtext','')}")
-    choice = input(f"Choose [1-{len(items)}]: ").strip()
-    try:
-        item = items[int(choice) - 1]
-    except:
-        item = items[0]
 
-    token = load_bearer()
-    headers = build_headers(client="Android")
-    headers["Authorization"] = f"Bearer {token}"
+        while True:
+            vm_file, topic_id, topic_name = pick_viewmodel(location)
+            if not vm_file:
+                break
+            with open(vm_file, encoding="utf-8") as f:
+                data = json.load(f)
+            topic_items = parse_items_from_viewmodel(data)
 
-    title = sanitize_filename(item.get("title", "audio"))
-    folder = title
-    out_dir = AUDIO_DIR / location / folder
-    out_dir.mkdir(parents=True, exist_ok=True)
+            while True:
+                back_to_topic = False
+                if args.media_type == "all":
+                    show_breadcrumb(location, topic_name, topic_id, "Media type")
+                    print("\n== Pick Media Type ==")
+                    print("  1) All items")
+                    print("  2) Audio only")
+                    print("  3) Video/animation only")
+                    print("  0) Back to topics")
+                    choice = input("Choose [0-3] default 1: ").strip()
+                    if choice == "0":
+                        break
+                    media_type = {"2": "audio", "3": "video"}.get(choice, "all")
+                else:
+                    media_type = args.media_type
 
-    if args.sleepcast or (item["category"] and item["category"].upper() == "SLEEPCAST"):
-            variants = fetch_variants(item["contentId"], headers,
-                            content_type="SLEEPCAST",
-                            args=args)
-    else:
-        variants = fetch_variants(item["entityId"], headers,
-                            content_type=item.get("category") or "None",
-                            args=args)
-    if not variants:
-        print("Not varient audio. Downloading directly...")
-        out_path = out_dir / f"{title}.{args.container}"
-        download_audio(item["contentId"], out_path, headers, container=args.container)
+                items = filter_media_items(topic_items, media_type)
+                if args.item:
+                    items = select_item(items, args.item)
+                if not items:
+                    print(f"No matching {media_type} items found in this topic.")
+                    if args.media_type == "all":
+                        continue
+                    break
 
-    if args.variant == "manual":
-        print("\n== Variants ==")
-        for i, v in enumerate(variants, 1):
-            vid = v.get("id")
-            fname = v.get("filename", "")
-            dur = v.get("duration", "")
-            print(f"  {i}) {vid} {fname} {dur}min")
-        choice = input(f"Choose [1-{len(variants)}]: ").strip()
-        try:
-            v = variants[int(choice) - 1]
-        except:
-            v = variants[0]
-        vid = v.get("id")
-        out_path = out_dir / f"{title}-{vid}.{args.container}"
-        download_audio(vid, out_path, headers, url=v.get("url"))
-    else:
-        for v in variants:
-            vid = v.get("id")
-            narr = sanitize_filename(v.get("narrator", ""))
-            dur = v.get("duration", "")
-            fname = f"{title}"
-            if narr:
-                fname += f"-{narr}"
-            if dur:
-                fname += f"-{dur}min"
-            fname += f"-{vid}.{args.container}"
-            out_path = out_dir / fname
-            download_audio(vid, out_path, headers, url=v.get("url"))
+                while True:
+                    if args.item:
+                        items_to_download = items
+                    else:
+                        media_label = {"all": "All items", "audio": "Audio", "video": "Video/animation"}[media_type]
+                        show_breadcrumb(location, topic_name, topic_id, media_label, "Download scope")
+                        print("\n== Items in this topic ==")
+                        for i, it in enumerate(items, 1):
+                            kind = "VIDEO" if is_video(it) else "AUDIO"
+                            print(f"  {i}) [{kind}] {it['title']} ({it['category']}) {it.get('subtext','')}")
+                        print("\n== Download Scope ==")
+                        print(f"  1) Download all {len(items)} matching items in this topic")
+                        print("  2) Select multiple items by number")
+                        print("  0) Back to media type / topics")
+                        while True:
+                            choice = input("Choose [0-2] default 1: ").strip() or "1"
+                            if choice in {"0", "1", "2"}:
+                                break
+                            print("Invalid choice. Enter 1 to download all, 2 to select items, or 0 to go back.")
+                        if choice == "0":
+                            if args.media_type == "all":
+                                break
+                            back_to_topic = True
+                            break
+                        if choice == "2":
+                            show_breadcrumb(location, topic_name, topic_id, media_label, "Select items")
+                            print("\nEnter item numbers separated by commas; ranges are supported (for example: 2,4-6). Enter 0 to go back.")
+                            while True:
+                                selection = input(f"Select [1-{len(items)}]: ").strip()
+                                indices = parse_number_selection(selection, len(items))
+                                if indices is None:
+                                    break
+                                if indices:
+                                    items_to_download = [items[index] for index in indices]
+                                    break
+                                print("Invalid selection. Use item numbers or ranges from the list.")
+                            if indices is None:
+                                continue
+                        else:
+                            items_to_download = items
+
+                    token = load_bearer()
+                    headers = build_headers(client="Android")
+                    headers["Authorization"] = f"Bearer {token}"
+
+                    batch_confirmed = False
+                    if len(items_to_download) > 1 and any(is_video(item) for item in items_to_download):
+                        current_media_label = {"all": "All items", "audio": "Audio", "video": "Video/animation"}[media_type]
+                        show_breadcrumb(location, topic_name, topic_id, current_media_label, "Confirm batch")
+                        print(f"This will download {len(items_to_download)} selected items.")
+                        confirm = input("Continue with the whole selection? [y/N/0]: ").strip().casefold()
+                        if confirm not in {"y", "yes"}:
+                            print("Returning to the previous menu.")
+                            continue
+                        batch_confirmed = True
+
+                    prepared_variants = choose_batch_variants(items_to_download, headers, args)
+                    if prepared_variants is None:
+                        print("Returning to the previous menu.")
+                        continue
+
+                    cancelled = False
+                    for item in items_to_download:
+                        title = sanitize_filename(item.get("title", "audio"))
+                        topic_dir = topic_folder_name(location, topic_id, topic_name)
+                        media_dir = "video" if is_video(item) else "audio"
+                        out_dir = AUDIO_DIR / location / topic_dir / media_dir
+                        out_dir.mkdir(parents=True, exist_ok=True)
+                        show_breadcrumb(location, topic_name, topic_id,
+                                        "Video/animation" if is_video(item) else "Audio",
+                                        f"Downloading {title}")
+                        print(f"\nDownloading {'video' if is_video(item) else 'audio'}: {title}")
+                        if download_item(item, out_dir, headers, args, interactive=True,
+                                         breadcrumb=(location, topic_name, topic_id),
+                                         confirm_download=not batch_confirmed,
+                                         prepared_variants=prepared_variants[id(item)],
+                                         variants_preselected=True) is False:
+                            cancelled = True
+                            break
+                    if cancelled:
+                        if args.item:
+                            break
+                        continue
+                    show_breadcrumb(location, topic_name, topic_id, "Download complete")
+                    print("\nDownload complete. Choose another item or go back to the previous menu.")
+                    if args.item:
+                        return
+                if back_to_topic:
+                    break
 
 
 def main():
@@ -354,6 +771,7 @@ def main():
         data = json.load(f)
 
     items = parse_items_from_viewmodel(data)
+    items = filter_media_items(items, args.media_type)
     if args.item:
         items = select_item(items, args.item)
         if not items:
@@ -366,45 +784,22 @@ def main():
     token = load_bearer()
     headers = build_headers(client="Android")
     headers["Authorization"] = f"Bearer {token}"
+    topic_name = topic_name_for(args.location, args.topic_id)
+    topic_dir = topic_folder_name(args.location, args.topic_id, topic_name)
+
+    prepared_variants = choose_batch_variants(items, headers, args)
+    if prepared_variants is None:
+        print("Download cancelled.")
+        return
 
     for item in items:
         title = sanitize_filename(item.get("title", "audio"))
-        folder = title
-        out_dir = AUDIO_DIR / args.location / folder
+        media_dir = "video" if is_video(item) else "audio"
+        out_dir = AUDIO_DIR / args.location / topic_dir / media_dir
         out_dir.mkdir(parents=True, exist_ok=True)
-
-        if args.sleepcast or (item.get("category") and item.get("category").upper() == "SLEEPCAST"):
-            variants = fetch_variants(item.get("contentId"), headers,
-                                      content_type="SLEEPCAST",
-                                      args=args)
-        else:
-            variants = fetch_variants(item.get("entityId"), headers,
-                                      content_type=item.get("category") or "None",
-                                      args=args)
-
-        if not variants:
-            out_path = out_dir / f"{title}.{args.container}"
-            download_audio(item.get("contentId"), out_path, headers, container=args.container)
-            continue
-
-        if args.variant == "manual":
-            v = variants[0]
-            vid = v.get("id")
-            out_path = out_dir / f"{title}-{vid}.{args.container}"
-            download_audio(vid, out_path, headers, url=v.get("url"))
-        else:
-            for v in variants:
-                vid = v.get("id")
-                narr = sanitize_filename(v.get("narrator", ""))
-                dur = v.get("duration", "")
-                fname = f"{title}"
-                if narr:
-                    fname += f"-{narr}"
-                if dur:
-                    fname += f"-{dur}min"
-                fname += f"-{vid}.{args.container}"
-                out_path = out_dir / fname
-                download_audio(vid, out_path, headers, url=v.get("url"))
+        download_item(item, out_dir, headers, args,
+                      prepared_variants=prepared_variants[id(item)],
+                      variants_preselected=True)
 
 
 if __name__ == "__main__":

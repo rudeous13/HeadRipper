@@ -1,4 +1,5 @@
 requests
+pymupdf>=1.24,<2
 playwright
 python-dotenv
 keyring

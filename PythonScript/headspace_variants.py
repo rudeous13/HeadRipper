@@ -143,21 +143,16 @@ def fetch_sleepcast_variants_v3(content_id: str | int, headers: dict, *,
 
     url = (f"https://api.prod.headspace.com/content-interface/v3/playable-assets"
            f"?contentId={content_id}&date={target_date}&parentContentId=&audioDescriptionEnabled=false")
-    print(url)
-    input("Press Enter to continue...")
     resp = requests.get(url, headers=headers)
     if not resp.ok:
         raise RuntimeError(f"[err] v3 playable-assets failed for {content_id}: {resp.status_code}")
     data = resp.json()
-    print(data)
-    input("Press Enter to continue...")
     variants = []
     for entry in data:
         mid = entry.get("mediaItemId")
         vid = entry.get("id")            # e.g. "SC-408-VOICE-73313"
         track_type = (entry.get("metadata") or {}).get("trackType") or "UNKNOWN"
 
-        print(f"v3 MediaID = {mid}")
         if not mid:
             continue
 

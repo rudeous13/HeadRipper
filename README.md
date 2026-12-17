@@ -16,6 +16,8 @@ Add a download button directly inside Headspace’s site to grab whatever audio 
 **Python Scripts**
 Automate catalog building and batch downloads from the command line. Perfect for pulling whole categories in one go.
 
+Animation items are downloaded as MP4 files. When Headspace returns multiple video renditions, the default chooses the highest-quality rendition before downloading; it does not download every rendition or re-encode the file locally.
+
 **Sleepcast Support (NEW)**
 Full integration with Headspace’s newer v3 API.
 Download the **Mixed track** (default) or grab all three:
@@ -144,8 +146,10 @@ python Download_Audio.py
 ```
 
 * Shows only the locations & topics you’ve already cached
-* Lets you browse and pick tracks
-* Saves files to `Saved/Audio/[Location]/[Category]/[Title-Author-Length].mp3`
+* Lets you choose audio, video/animation, or all items, then download every matching item or select multiple item numbers/ranges
+* Use `0` to return to the previous menu; use `0` at the location menu to exit
+* After a download, returns to the topic item list so you can choose another download without restarting
+* Saves files directly under `Saved/Audio/[Location]/[Topic]/audio/` or `.../video/`, without per-item folders
 
 Batch mode:
 
@@ -163,16 +167,18 @@ python Download_Audio.py --location SLEEP --topic-id 42 --item "Item title"
 ```
 
 This works for regular audio such as sleep music, wind downs, and soundscapes as well as Sleepcasts.
+Animation/video items in a topic are detected from the cached viewmodel and saved as `.mp4`; audio items continue to use the selected audio container.
 
 Options:
 
+* `--media-type all|audio|video` → filter a topic by item type; interactive mode prompts when omitted
 * `--location` → `SLEEP`, `MEDITATE`, or `FOCUS`; location names are case-insensitive
 * `--topic-id 41` → select the cached Sleepcasts topic
 * `--item 116` → select one cached sleepcast by its 1-based number or title in quotes; `--title` is retained as an alias
 * `--date YYYY-MM-DD` → override the playback date (default: today); `--sleep-date` is an alias
 * `--all-tracks` → download VOICE + AMBIENCE + MIXED; `--include-split` is an alias
 * `--mixed-only` → download only the Mixed track (default)
-* `--variant manual` → choose one returned audio variant interactively
+* `--variant manual` → choose a returned video rendition interactively; audio keeps its existing variant behavior
 
 
 ---
